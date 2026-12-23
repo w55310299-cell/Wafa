@@ -4,6 +4,7 @@
 #  v10 — Integrated vision-based hCaptcha solver
 # ============================================================
 
+import requests
 import os
 import re
 import io
@@ -18,7 +19,6 @@ import httpx
 from datetime import datetime
 from typing import List, Optional, Callable
 
-import requests
 
 # ═══════════════════ CONFIG ═══════════════════
 BEACON_FORM_URL = "https://nationalemergenciestrust.beaconforms.com/form/07894983"
