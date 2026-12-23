@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 # ============================================================
 #  main.py — Beacon Forms Checker + hCaptcha Vision Solver
-#  v10 — Integrated vision-based hCaptcha solver
+#  v11 — Final async fix
 # ============================================================
 
-import requests
 import os
 import re
 import io
@@ -17,8 +16,9 @@ import argparse
 import asyncio
 import httpx
 from datetime import datetime
-from typing import List, Optional, Callable
+from typing import List, Optional
 
+import requests
 
 # ═══════════════════ CONFIG ═══════════════════
 BEACON_FORM_URL = "https://nationalemergenciestrust.beaconforms.com/form/07894983"
@@ -37,7 +37,7 @@ SHOT_BOT_TOKEN = "7327856614:AAG9fY6rjp_wPKTLNnQCgoZdzagla3h9-80"
 SHOT_CHAT_ID = "6843321125"
 
 # Vision model (OpenAI-compatible)
-VISION_BASE_URL = os.environ.get("VISION_BASE_URL", "https://api.openai.com/v1")
+VISION_BASE_URL = os.environ.get("VISION_BASE_URL", "https://api.openai.com/")
 VISION_API_KEY = os.environ.get("VISION_API_KEY", "")
 VISION_MODEL = os.environ.get("VISION_MODEL", "gpt-4o-mini")
 VISION_MODEL_DETAIL = os.environ.get("VISION_MODEL_DETAIL", "")
@@ -283,70 +283,76 @@ JS_FIND_VERIFY = r"""
 """
 
 
-def _challenge_iframe(page):
+# ═══════════════════ HCAPTCHA DETECTION (async) ═══════════════════
+async def _challenge_iframe(page):
     for sel in CHALLENGE_SELS:
-        loc = page.locator(sel)
         try:
-            if loc.count():
-                return loc.first
+            loc = page.locator(sel).first
+            cnt = await loc.count()
+            if cnt > 0:
+                return loc
         except Exception:
-            pass
+            continue
     return None
 
 
-def _challenge_frame(page):
-    loc = _challenge_iframe(page)
+async def _challenge_frame(page):
+    loc = await _challenge_iframe(page)
     if loc is None:
         return None
     try:
-        handle = loc.element_handle(timeout=500)
+        handle = await loc.element_handle(timeout=800)
         if handle is None:
             return None
-        return handle.content_frame()
+        fr = await handle.content_frame()
+        return fr
     except Exception:
         return None
 
 
-def _wait_challenge_frame(page, timeout: float = 15.0):
+async def _wait_challenge_frame(page, timeout: float = 15.0):
     end = time.time() + timeout
     while time.time() < end:
-        fr = _challenge_frame(page)
+        fr = await _challenge_frame(page)
         if fr is not None:
             try:
-                if fr.evaluate("() => document.querySelectorAll('[data-zka-tile]').length") >= 0:
-                    if fr.evaluate(JS_COLLECT_TILES):
-                        return fr
+                tiles = await fr.evaluate(JS_COLLECT_TILES)
+                if tiles:
+                    return fr
             except Exception:
                 pass
-        time.sleep(0.12)
+        await page.wait_for_timeout(120)
     return None
 
 
-def open_checkbox(page) -> bool:
+async def open_checkbox(page) -> bool:
     sels = [
         'iframe[title*="checkbox" i]',
         'iframe[title*="hCaptcha" i]',
         'iframe[src*="hcaptcha.com"]',
     ]
     for sel in sels:
-        loc = page.locator(sel)
         try:
-            if not loc.count():
+            loc = page.locator(sel).first
+            if await loc.count() == 0:
                 continue
-            fr = loc.first.element_handle(timeout=800).content_frame()
+            handle = await loc.element_handle(timeout=800)
+            if handle is None:
+                continue
+            fr = await handle.content_frame()
             if fr is None:
                 continue
             box = fr.locator("#checkbox")
-            if box.count():
-                box.first.click(timeout=4000)
+            if await box.count() > 0:
+                await box.first.click(timeout=4000)
                 return True
         except Exception:
             continue
     return False
 
 
-def _collect(frame):
-    raw = frame.evaluate(JS_COLLECT_TILES) or []
+async def _collect(frame):
+    raw = await frame.evaluate(JS_COLLECT_TILES) or []
     images, indices = [], []
     for item in raw:
         data = item.get("data") or ""
@@ -359,18 +365,18 @@ def _collect(frame):
                 pass
         try:
             el = frame.locator(f'[data-zka-tile="{item["i"]}"]').first
-            images.append(el.screenshot(timeout=4000))
+            images.append(await el.screenshot(timeout=4000))
             indices.append(item["i"])
         except Exception:
             pass
     return images, indices
 
 
-def _boxes(frame, indices):
+async def _boxes(frame, indices):
     out = {}
     for i in indices:
         try:
-            b = frame.locator(f'[data-zka-tile="{i}"]').first.bounding_box()
+            b = await frame.locator(f'[data-zka-tile="{i}"]').first.bounding_box()
             if b:
                 out[i] = b
         except Exception:
@@ -378,23 +384,23 @@ def _boxes(frame, indices):
     return out
 
 
-def _click_at(page, box):
+async def _click_at(page, box):
     x = box["x"] + box["width"] * random.uniform(0.35, 0.65)
     y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
-    page.mouse.move(x, y, steps=random.randint(5, 11))
-    time.sleep(random.uniform(0.02, 0.07))
-    page.mouse.down()
-    time.sleep(random.uniform(0.02, 0.05))
-    page.mouse.up()
-    time.sleep(random.uniform(0.06, 0.16))
+    await page.mouse.move(x, y, steps=random.randint(5, 11))
+    await page.wait_for_timeout(random.randint(20, 70))
+    await page.mouse.down()
+    await page.wait_for_timeout(random.randint(20, 50))
+    await page.mouse.up()
+    await page.wait_for_timeout(random.randint(60, 160))
 
 
-def _done(page) -> bool:
-    loc = _challenge_iframe(page)
+async def _done(page) -> bool:
+    loc = await _challenge_iframe(page)
     if loc is None:
         return True
     try:
-        return not loc.is_visible()
+        return not await loc.is_visible()
     except Exception:
         return True
 
@@ -402,23 +408,29 @@ def _done(page) -> bool:
 async def solve_hcaptcha_async(page, max_rounds: int = 5,
                                 auto_open: bool = True,
                                 settle: float = 1.0) -> bool:
-    """نسخة async — تستخدم asyncio.to_thread للـ requests المتزامنة."""
-    def _log(m): print(m, flush=True)
-    if auto_open and _challenge_frame(page) is None:
-        await page.wait_for_timeout(300)
-        open_checkbox(page)
+    def _log(m):
+        print(m, flush=True)
+
+    if auto_open:
+        cf = await _challenge_frame(page)
+        if cf is None:
+            await page.wait_for_timeout(300)
+            try:
+                await open_checkbox(page)
+            except Exception:
+                pass
 
     for round_no in range(1, max_rounds + 1):
-        frame = _wait_challenge_frame(page, timeout=15 if round_no == 1 else 8)
+        frame = await _wait_challenge_frame(page, timeout=15 if round_no == 1 else 8)
         if frame is None:
-            if _done(page):
+            if await _done(page):
                 _log("[hcaptcha] solved (no challenge shown)")
                 return True
             _log("[hcaptcha] challenge frame not found")
             return False
 
         try:
-            prompt = (frame.evaluate(JS_FIND_PROMPT) or "").strip()
+            prompt = (await frame.evaluate(JS_FIND_PROMPT) or "").strip()
         except Exception:
             prompt = ""
         if not prompt:
@@ -426,7 +438,13 @@ async def solve_hcaptcha_async(page, max_rounds: int = 5,
             await page.wait_for_timeout(500)
             continue
 
-        images, indices = _collect(frame)
+        try:
+            images, indices = await _collect(frame)
+        except Exception as e:
+            _log(f"[hcaptcha] collect err: {e}")
+            await page.wait_for_timeout(400)
+            continue
+
         if len(images) < 4:
             _log(f"[hcaptcha] only {len(images)} tiles, retrying")
             await page.wait_for_timeout(400)
@@ -436,28 +454,28 @@ async def solve_hcaptcha_async(page, max_rounds: int = 5,
         chosen = sorted(set(indices[p] for p in picked if 0 <= p < len(indices)))
         _log(f"[hcaptcha] round {round_no}: prompt={prompt!r} -> tiles={chosen}")
 
-        boxes = _boxes(frame, chosen)
+        boxes = await _boxes(frame, chosen)
         for i in chosen:
             if i in boxes:
-                _click_at(page, boxes[i])
+                await _click_at(page, boxes[i])
 
         await page.wait_for_timeout(random.randint(150, 350))
 
         try:
-            has_btn = frame.evaluate(JS_FIND_VERIFY)
+            has_btn = await frame.evaluate(JS_FIND_VERIFY)
             if has_btn:
                 btn = frame.locator('[data-zka-verify="1"]').first
-                b = btn.bounding_box()
+                b = await btn.bounding_box()
                 if b:
-                    _click_at(page, b)
+                    await _click_at(page, b)
                 else:
-                    btn.click(timeout=3000)
+                    await btn.click(timeout=3000)
         except Exception:
             pass
 
         await page.wait_for_timeout(int(settle * 1000))
 
-        if _done(page):
+        if await _done(page):
             _log("[hcaptcha] solved")
             return True
 
@@ -1033,9 +1051,8 @@ class BeaconSessionBuilder:
                     await page.wait_for_timeout(2000)
                     if captured["jwt"]:
                         break
-                    # شوف لو فيه hcaptcha challenge
                     try:
-                        challenge_frame = _challenge_frame(page)
+                        challenge_frame = await _challenge_frame(page)
                     except Exception:
                         challenge_frame = None
                     if challenge_frame is not None:
@@ -1049,10 +1066,8 @@ class BeaconSessionBuilder:
                             self._log("hCaptcha failed, retrying after delay...")
                             await page.wait_for_timeout(3000)
                     else:
-                        # مفيش challenge - يمكن الفورم اتبعت
                         if captured["jwt"]:
                             break
-                        # دور تاني
                         await page.wait_for_timeout(1000)
 
                 # 13. انتظر /portal — 9 دقايق
@@ -1069,10 +1084,9 @@ class BeaconSessionBuilder:
                     if waited in shot_at and waited not in shot_taken:
                         await self._shot(page, f"wait_{waited}s")
                         shot_taken.add(waited)
-                    # لو challenge ظهر تاني - حلها
                     if waited % 60 == 0 and not captured["jwt"]:
                         try:
-                            cf = _challenge_frame(page)
+                            cf = await _challenge_frame(page)
                         except Exception:
                             cf = None
                         if cf is not None:
