@@ -1,3 +1,5 @@
-httpx
-playwright
 requests
+playwright
+ddddocr
+pillow
+pytesseract
