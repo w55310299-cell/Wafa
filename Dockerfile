@@ -21,6 +21,8 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir \
        httpx==0.28.1 \
        playwright==1.52.0 \
+       requests==2.32.5 \
+       pillow==11.0.0 \
     && playwright install chromium
 
 COPY main.py .
